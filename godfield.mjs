@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { startGame } from './game.mjs';
+import { attachGame, startGame } from './game.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const directory = fileURLToPath(new URL('./.godfield/', import.meta.url));
@@ -12,14 +12,17 @@ const stateFile = fileURLToPath(new URL('./.godfield/session.json', import.meta.
 const idleMs = 15 * 60 * 1000;
 const help = `Usage: node godfield.mjs <command>
   start        Start one CPU match in 修行
+  attach [URL] Connect to an active match in an existing local Chromium browser
   observe      Read the visible board and save screen.png
   card N       Hover the Nth card (leftmost is 1)
   pick N       Click the Nth card (leftmost is 1)
+  target NAME  Select an available player by exact name or #number
   confirm      Click the active move confirmation area
+  finish       Leave the result screen after recording the outcome
   label TEXT   Click a unique visible label within the match board
   click X Y    Click a pixel within the match board
   hover X Y    Hover a pixel within the match board
-  stop         Close the game browser`;
+  stop         End the harness session`;
 
 async function readSession() {
   try {
@@ -46,7 +49,8 @@ async function serve() {
 
   let game;
   try {
-    game = await startGame(directory);
+    const endpoint = process.env.GODFIELD_CDP_ENDPOINT;
+    game = endpoint ? await attachGame(directory, endpoint) : await startGame(directory);
   } catch (error) {
     await updateSession({ ...state, error: error.message });
     return;
@@ -133,7 +137,7 @@ async function request(session, message) {
   return data;
 }
 
-async function start() {
+async function start(endpoint = '') {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const state = { token: randomBytes(32).toString('hex') };
   try {
@@ -145,7 +149,7 @@ async function start() {
 
   const child = spawn(process.execPath, [script, '_serve'], {
     detached: true, stdio: 'ignore', windowsHide: true,
-    env: { ...process.env, GODFIELD_SESSION: state.token },
+    env: { ...process.env, GODFIELD_SESSION: state.token, GODFIELD_CDP_ENDPOINT: endpoint },
   });
   try {
     await new Promise((resolve, reject) => {
@@ -162,7 +166,7 @@ async function start() {
       if (child.exitCode !== null || child.signalCode !== null) throw new Error('Game process exited during startup.');
       await delay(200);
     }
-    throw new Error('Timed out starting 修行.');
+    throw new Error(endpoint ? 'Timed out attaching to the match.' : 'Timed out starting 修行.');
   } catch (error) {
     child.kill();
     if ((await readSession())?.token === state.token) await rm(stateFile, { force: true });
@@ -171,14 +175,14 @@ async function start() {
 }
 
 function parseCommand(command, args) {
-  if (['observe', 'confirm', 'stop'].includes(command) && args.length === 0) return { command };
+  if (['observe', 'confirm', 'finish', 'stop'].includes(command) && args.length === 0) return { command };
   if (['click', 'hover'].includes(command) && args.length === 2 && args.every((arg) => /^\d+$/.test(arg))) {
     return { command, x: Number(args[0]), y: Number(args[1]) };
   }
   if (['card', 'pick'].includes(command) && args.length === 1 && /^[1-9]\d*$/.test(args[0])) {
     return { command, number: Number(args[0]) };
   }
-  if (command === 'label' && args.length > 0 && args.join(' ').length <= 80) {
+  if (['label', 'target'].includes(command) && args.length > 0 && args.join(' ').length <= 80) {
     return { command, label: args.join(' ') };
   }
   throw new Error(help);
@@ -188,6 +192,15 @@ async function main([command, ...args]) {
   if (!command || ['help', '-h', '--help'].includes(command)) return console.log(help);
   if (command === '_serve') return serve();
   if (command === 'start' && !args.length) return console.log(JSON.stringify(await start(), null, 2));
+  if (command === 'attach' && args.length <= 1) {
+    const endpoint = new URL(args[0] || 'http://127.0.0.1:9222');
+    if (!['http:', 'ws:'].includes(endpoint.protocol)
+        || !['127.0.0.1', 'localhost', '[::1]'].includes(endpoint.hostname)
+        || endpoint.username || endpoint.password || endpoint.hash || endpoint.search) {
+      throw new Error('Use the local Chromium DevTools HTTP or WebSocket URL.');
+    }
+    return console.log(JSON.stringify(await start(endpoint.href), null, 2));
+  }
 
   const message = parseCommand(command, args);
   const session = await readSession();
