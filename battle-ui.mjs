@@ -39,6 +39,7 @@ export function readBattleScreen() {
   };
   const hit = (element, point) => element.contains(document.elementFromPoint(point.x, point.y));
   const center = (rect) => ({ x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) });
+  const icon = (element) => element.querySelector('img')?.getAttribute('src') ?? null;
 
   const cardPositions = new Map();
   for (const card of frame.querySelectorAll('div[style*="width: 80px"][style*="height: 100px"]')) {
@@ -50,7 +51,7 @@ export function readBattleScreen() {
     if (!front || !card.contains(front)) continue;
     const key = `${point.x},${point.y}`;
     if (!cardPositions.has(key)) {
-      cardPositions.set(key, { ...point, summary: card.innerText.trim(), selectable: getComputedStyle(front).cursor === 'pointer' });
+      cardPositions.set(key, { ...point, summary: card.innerText.trim(), icon: icon(card), selectable: getComputedStyle(front).cursor === 'pointer' });
     }
   }
   const hand = Array.from(cardPositions.values()).sort((a, b) => a.x - b.x || a.y - b.y);
@@ -63,8 +64,42 @@ export function readBattleScreen() {
     return [{ ...point, left, top, width: Math.round(rect.width / sx), height: Math.round(rect.height / sy), label: element.innerText.trim() }];
   });
 
+  const spans = Array.from(frame.querySelectorAll('span'));
   const confirmAreas = actions.filter((point) => point.top === 85 && point.width === 310 && point.height === 300);
-  const players = Array.from(frame.querySelectorAll('span')).flatMap((element) => {
+  let confirmation = null;
+  if (confirmAreas.length === 1) {
+    const [area] = confirmAreas;
+    const caption = spans.find((element) => {
+      if (!visible(element) || !element.innerText.trim()) return false;
+      const { rect, top } = layout(element);
+      return top === 395 && Math.round(rect.height / sy) === 40 && Math.abs(center(rect).x - area.x) <= 2;
+    });
+    area.label = caption?.innerText.trim() || area.label;
+    confirmation = { x: area.x, y: area.y, label: area.label };
+  }
+
+  const detailsPanel = Array.from(frame.querySelectorAll('div[style*="left: 770px"][style*="top: 420px"][style*="width: 300px"]'))
+    .find((element) => visible(element) && element.innerText.trim());
+  let cardDetail = null;
+  if (detailsPanel) {
+    const text = detailsPanel.innerText.trim();
+    const [name, ...lines] = text.split('\n');
+    const price = lines.at(-1)?.match(/^[¥￥]\s*(\d+)$/u);
+    if (price) lines.pop();
+    const mp = lines.at(-2) === '消費' ? lines.at(-1)?.match(/^MP\s*(\d+)$/u) : null;
+    if (mp) lines.splice(-2);
+    const elementLabels = { fire: '火', water: '水', wood: '木', stone: '土', light: '光', darkness: '闇' };
+    const attributes = Array.from(detailsPanel.querySelectorAll('img')).flatMap((image) => {
+      const key = image.getAttribute('src')?.match(/\/images\/elements\/(\w+)\./)?.[1];
+      return visible(image) && elementLabels[key] ? [elementLabels[key]] : [];
+    });
+    cardDetail = {
+      name, effect: lines.join('\n'), price: price ? Number(price[1]) : null,
+      mpCost: mp ? Number(mp[1]) : null, attributes: [...new Set(attributes)], text, icon: icon(detailsPanel),
+    };
+  }
+
+  const players = spans.flatMap((element) => {
     if (element.textContent.trim() !== 'HP' || !visible(element) || layout(element).left < 680) return [];
     for (let row = element.parentElement; row && row !== frame; row = row.parentElement) {
       const { rect, left } = layout(row);
@@ -81,7 +116,7 @@ export function readBattleScreen() {
   const footer = Array.from(frame.children).find((element) => layout(element).top === 690);
   const finishLabel = frame.innerText.split('\n').includes('戦いを終わる');
   const names = new Set(players.map((player) => player.name));
-  const topNames = Array.from(frame.querySelectorAll('span')).flatMap((element) => {
+  const topNames = spans.flatMap((element) => {
     const name = element.innerText.trim();
     if (!names.has(name) || !visible(element)) return [];
     const { left, top } = layout(element);
@@ -94,8 +129,9 @@ export function readBattleScreen() {
     actor: topNames[0]?.name ?? null,
     targets: topNames.slice(1).map((target) => target.name),
     hand: hand.map((card, i) => ({ number: i + 1, ...card })),
+    cardDetail,
     players: players.map((player, i) => ({ number: i + 1, ...player })),
     actions: actions.map(({ x, y, label }) => ({ x, y, label })),
-    confirmation: confirmAreas.length === 1 ? { x: confirmAreas[0].x, y: confirmAreas[0].y } : null,
+    confirmation,
   };
 }

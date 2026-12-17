@@ -1,10 +1,11 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { attachGame, startGame } from './game.mjs';
+import { attachGame, readRules, startGame } from './game.mjs';
+import { startupTimeout } from './settings.mjs';
 
 const script = fileURLToPath(import.meta.url);
 const directory = fileURLToPath(new URL('./.godfield/', import.meta.url));
@@ -14,7 +15,9 @@ const help = `Usage: node godfield.mjs <command>
   start        Start one CPU match in 修行
   attach [URL] Connect to an active match in an existing local Chromium browser
   observe      Read the visible board and save screen.png
-  card N       Hover the Nth card (leftmost is 1)
+  hand         Read names, effects, and costs for the current hand
+  card N       Read the Nth card's details (leftmost is 1)
+  rules [TAB]  Read a section of the official rulebook in a separate browser
   pick N       Click the Nth card (leftmost is 1)
   target NAME  Select an available player by exact name or #number
   confirm      Click the active move confirmation area
@@ -50,7 +53,7 @@ async function serve() {
   let game;
   try {
     const endpoint = process.env.GODFIELD_CDP_ENDPOINT;
-    game = endpoint ? await attachGame(directory, endpoint) : await startGame(directory);
+    game = endpoint ? await attachGame(directory, endpoint) : await startGame(directory, state.startupDeadline);
   } catch (error) {
     await updateSession({ ...state, error: error.message });
     return;
@@ -126,20 +129,32 @@ async function serve() {
 }
 
 async function request(session, message) {
-  const response = await fetch(`http://127.0.0.1:${session.port}/`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${session.token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(message),
-    signal: AbortSignal.timeout(15000),
+  // This is local IPC even when Node's global HTTP agent is configured to use a proxy.
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({
+      host: '127.0.0.1', port: session.port, path: '/', method: 'POST', agent: false,
+      headers: { Authorization: `Bearer ${session.token}`, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(message.command === 'finish' ? 27_000 : 15_000),
+    }, async (res) => {
+      try {
+        const chunks = [];
+        for await (const chunk of res) chunks.push(chunk);
+        const data = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (res.statusCode !== 200) throw new Error(data.error || `Harness HTTP ${res.statusCode}`);
+        resolve(data);
+      } catch (error) {
+        reject(error);
+      }
+    });
+    req.on('error', reject);
+    req.end(JSON.stringify(message));
   });
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.error);
-  return data;
 }
 
 async function start(endpoint = '') {
+  const startupDeadline = Date.now() + (endpoint ? 70_000 : startupTimeout());
   await mkdir(directory, { recursive: true, mode: 0o700 });
-  const state = { token: randomBytes(32).toString('hex') };
+  const state = { token: randomBytes(32).toString('hex'), startupDeadline };
   try {
     await writeFile(stateFile, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
   } catch (error) {
@@ -147,9 +162,16 @@ async function start(endpoint = '') {
     throw new Error('A session already exists. Run observe to resume or stop to clear it.');
   }
 
+  const env = { ...process.env, GODFIELD_SESSION: state.token, GODFIELD_CDP_ENDPOINT: endpoint };
+  if (endpoint) {
+    const configuredBypass = (env.no_proxy || env.NO_PROXY || '').trim();
+    const bypass = configuredBypass === '*' ? '*' : [configuredBypass, 'localhost', '127.0.0.1', '[::1]'].filter(Boolean).join(',');
+    env.NO_PROXY = bypass;
+    env.no_proxy = bypass;
+  }
   const child = spawn(process.execPath, [script, '_serve'], {
     detached: true, stdio: 'ignore', windowsHide: true,
-    env: { ...process.env, GODFIELD_SESSION: state.token, GODFIELD_CDP_ENDPOINT: endpoint },
+    env,
   });
   try {
     await new Promise((resolve, reject) => {
@@ -157,16 +179,16 @@ async function start(endpoint = '') {
       child.once('error', reject);
     });
     child.unref();
-    const deadline = Date.now() + 70000;
+    const deadline = startupDeadline + 8_000;
     while (Date.now() < deadline) {
       const current = await readSession();
       if (!current || current.token !== state.token) throw new Error('Session ended during startup.');
       if (current.error) throw new Error(current.error);
-      if (current.port) return request(current, { command: 'observe' });
+      if (current.port) return await request(current, { command: 'observe' });
       if (child.exitCode !== null || child.signalCode !== null) throw new Error('Game process exited during startup.');
       await delay(200);
     }
-    throw new Error(endpoint ? 'Timed out attaching to the match.' : 'Timed out starting 修行.');
+    throw new Error(endpoint ? 'Timed out attaching to the match.' : 'Timed out starting 修行. Increase GODFIELD_START_TIMEOUT_MS and retry.');
   } catch (error) {
     child.kill();
     if ((await readSession())?.token === state.token) await rm(stateFile, { force: true });
@@ -175,7 +197,7 @@ async function start(endpoint = '') {
 }
 
 function parseCommand(command, args) {
-  if (['observe', 'confirm', 'finish', 'stop'].includes(command) && args.length === 0) return { command };
+  if (['observe', 'hand', 'confirm', 'finish', 'stop'].includes(command) && args.length === 0) return { command };
   if (['click', 'hover'].includes(command) && args.length === 2 && args.every((arg) => /^\d+$/.test(arg))) {
     return { command, x: Number(args[0]), y: Number(args[1]) };
   }
@@ -191,6 +213,7 @@ function parseCommand(command, args) {
 async function main([command, ...args]) {
   if (!command || ['help', '-h', '--help'].includes(command)) return console.log(help);
   if (command === '_serve') return serve();
+  if (command === 'rules' && args.length <= 1) return console.log(JSON.stringify(await readRules(args[0]), null, 2));
   if (command === 'start' && !args.length) return console.log(JSON.stringify(await start(), null, 2));
   if (command === 'attach' && args.length <= 1) {
     const endpoint = new URL(args[0] || 'http://127.0.0.1:9222');
@@ -208,12 +231,13 @@ async function main([command, ...args]) {
     try {
       return console.log(JSON.stringify(await request(session, message), null, 2));
     } catch (error) {
-      if (error.cause?.code !== 'ECONNREFUSED') throw error;
+      if (error.code !== 'ECONNREFUSED') throw error;
     }
   }
 
   if (command === 'stop') {
-    if (session && !session.port && !session.error && Date.now() - (await stat(stateFile)).mtimeMs < 75000) {
+    if (session && !session.port && !session.error
+        && Date.now() < (session.startupDeadline ?? (await stat(stateFile)).mtimeMs + 75_000) + 8_000) {
       throw new Error('Session is starting. Wait for start to finish before stopping.');
     }
     await rm(stateFile, { force: true });
