@@ -54,6 +54,8 @@ node godfield.mjs attach http://127.0.0.1:9222
 
 手札の番号は最新の観測を使います。`handScan: "changed"` は取得中に盤面が変わったことを示すので、必要なら手札を取り直します。ゲームが詳細を表示できないカードでは `detail` は `null` です。ブラウザツールだけで操作する場合は、画面をホバーしてから `readBattleScreen` を評価すると `cardDetail` を読めます。観測結果の `phase` が `outside-battle` のときは、Museのブラウザで試合を開きます。
 
+`finish` 後の `outside-battle` も同じキーを返します。`turn`、`actor`、`self`、`board` は `null`、`targets` と `actions` は空配列です。
+
 ### ルールを調べる
 
 試合前に `node godfield.mjs rules` を実行すると、教典の属性、災い、取引、奇跡、守護神、超常現象のタブを読みます。`rules 災い` のようにタブを指定すると、そのタブだけを取得します。教典が図鑑のアイコンだけを表示するタブでは `visualCatalog` が返ります。対戦中の個別カードの効果は `hand` または `card N` で確認できます。ブラウザツールだけを使う場合は、試合タブを残したまま別タブで [God Field](https://godfield.net/?lang=ja) を開き、「教典」を選びます。

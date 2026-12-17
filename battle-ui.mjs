@@ -25,7 +25,10 @@ export function readBattleScreen() {
 
   const turn = header?.innerText.match(/(?:^|\n)G\.F\.\s*(\d+)(?:\s*\/\s*\d+)?(?=\n|$)/)?.[1];
   if (!frame || turn === undefined) {
-    return { phase: 'outside-battle', mode: mode ?? null, viewport, text, hand: [], players: [], confirmation: null };
+    return {
+      phase: 'outside-battle', mode: mode ?? null, turn: null, viewport, board: null, text,
+      self: null, actor: null, targets: [], hand: [], cardDetail: null, players: [], actions: [], confirmation: null,
+    };
   }
 
   const frameRect = frame.getBoundingClientRect();
