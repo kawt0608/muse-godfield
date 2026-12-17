@@ -1,0 +1,217 @@
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { startGame } from './game.mjs';
+
+const script = fileURLToPath(import.meta.url);
+const directory = fileURLToPath(new URL('./.godfield/', import.meta.url));
+const stateFile = fileURLToPath(new URL('./.godfield/session.json', import.meta.url));
+const idleMs = 15 * 60 * 1000;
+const help = `Usage: node godfield.mjs <command>
+  start        Start one CPU match in 修行
+  observe      Read the visible board and save screen.png
+  card N       Hover the Nth card (leftmost is 1)
+  pick N       Click the Nth card (leftmost is 1)
+  confirm      Click the active move confirmation area
+  label TEXT   Click a unique visible label within the match board
+  click X Y    Click a pixel within the match board
+  hover X Y    Hover a pixel within the match board
+  stop         Close the game browser`;
+
+async function readSession() {
+  try {
+    return JSON.parse(await readFile(stateFile, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+}
+
+async function updateSession(state) {
+  const temporary = `${stateFile}.${state.token.slice(0, 12)}.tmp`;
+  await writeFile(temporary, JSON.stringify(state), { mode: 0o600 });
+  await rename(temporary, stateFile);
+}
+
+function reply(res, status, value) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(value));
+}
+
+async function serve() {
+  const state = await readSession();
+  if (!state || state.token !== process.env.GODFIELD_SESSION) return;
+
+  let game;
+  try {
+    game = await startGame(directory);
+  } catch (error) {
+    await updateSession({ ...state, error: error.message });
+    return;
+  }
+
+  let timer;
+  let busy = false;
+  let closing = false;
+  async function close() {
+    if (closing) return;
+    closing = true;
+    clearTimeout(timer);
+    server.close();
+    try {
+      await game.close();
+    } finally {
+      if ((await readSession())?.token === state.token) await rm(stateFile, { force: true });
+    }
+  }
+  function refreshTimer() {
+    clearTimeout(timer);
+    timer = setTimeout(() => void close(), idleMs);
+  }
+
+  const server = createServer({ requestTimeout: 5000 }, async (req, res) => {
+    if (req.method !== 'POST' || req.url !== '/' || req.headers.origin
+        || req.headers.authorization !== `Bearer ${state.token}`) {
+      reply(res, 403, { error: 'Access denied.' });
+      return;
+    }
+    if (busy || closing) {
+      reply(res, 409, { error: 'Session busy. Wait and observe again.' });
+      return;
+    }
+
+    busy = true;
+    try {
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of req) {
+        size += chunk.length;
+        if (size > 2048) throw new Error('Command is too large.');
+        chunks.push(chunk);
+      }
+      const message = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      refreshTimer();
+      if (message.command === 'stop') {
+        await close();
+        reply(res, 200, { stopped: true });
+      } else {
+        reply(res, 200, await game.run(message));
+      }
+    } catch (error) {
+      reply(res, 400, { error: error.message });
+    } finally {
+      busy = false;
+    }
+  });
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    await updateSession({ ...state, port: server.address().port });
+    refreshTimer();
+    process.once('SIGTERM', () => void close());
+    process.once('SIGINT', () => void close());
+  } catch (error) {
+    await close();
+    if (!await readSession()) await updateSession({ ...state, error: error.message });
+  }
+}
+
+async function request(session, message) {
+  const response = await fetch(`http://127.0.0.1:${session.port}/`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${session.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(message),
+    signal: AbortSignal.timeout(15000),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+
+async function start() {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const state = { token: randomBytes(32).toString('hex') };
+  try {
+    await writeFile(stateFile, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    throw new Error('A session already exists. Run observe to resume or stop to clear it.');
+  }
+
+  const child = spawn(process.execPath, [script, '_serve'], {
+    detached: true, stdio: 'ignore', windowsHide: true,
+    env: { ...process.env, GODFIELD_SESSION: state.token },
+  });
+  try {
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    child.unref();
+    const deadline = Date.now() + 70000;
+    while (Date.now() < deadline) {
+      const current = await readSession();
+      if (!current || current.token !== state.token) throw new Error('Session ended during startup.');
+      if (current.error) throw new Error(current.error);
+      if (current.port) return request(current, { command: 'observe' });
+      if (child.exitCode !== null || child.signalCode !== null) throw new Error('Game process exited during startup.');
+      await delay(200);
+    }
+    throw new Error('Timed out starting 修行.');
+  } catch (error) {
+    child.kill();
+    if ((await readSession())?.token === state.token) await rm(stateFile, { force: true });
+    throw error;
+  }
+}
+
+function parseCommand(command, args) {
+  if (['observe', 'confirm', 'stop'].includes(command) && args.length === 0) return { command };
+  if (['click', 'hover'].includes(command) && args.length === 2 && args.every((arg) => /^\d+$/.test(arg))) {
+    return { command, x: Number(args[0]), y: Number(args[1]) };
+  }
+  if (['card', 'pick'].includes(command) && args.length === 1 && /^[1-9]\d*$/.test(args[0])) {
+    return { command, number: Number(args[0]) };
+  }
+  if (command === 'label' && args.length > 0 && args.join(' ').length <= 80) {
+    return { command, label: args.join(' ') };
+  }
+  throw new Error(help);
+}
+
+async function main([command, ...args]) {
+  if (!command || ['help', '-h', '--help'].includes(command)) return console.log(help);
+  if (command === '_serve') return serve();
+  if (command === 'start' && !args.length) return console.log(JSON.stringify(await start(), null, 2));
+
+  const message = parseCommand(command, args);
+  const session = await readSession();
+  if (session?.port) {
+    try {
+      return console.log(JSON.stringify(await request(session, message), null, 2));
+    } catch (error) {
+      if (error.cause?.code !== 'ECONNREFUSED') throw error;
+    }
+  }
+
+  if (command === 'stop') {
+    if (session && !session.port && !session.error && Date.now() - (await stat(stateFile)).mtimeMs < 75000) {
+      throw new Error('Session is starting. Wait for start to finish before stopping.');
+    }
+    await rm(stateFile, { force: true });
+    return console.log(JSON.stringify({ stopped: true }));
+  }
+  throw new Error('No running game. Run stop to clear stale state, then start.');
+}
+
+try {
+  await main(process.argv.slice(2));
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 1;
+}
